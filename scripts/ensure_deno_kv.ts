@@ -31,7 +31,6 @@ const desiredDatabase = `${app}-kv`;
 
 await ensureApp(app);
 
-let database = desiredDatabase;
 const provision = await runDenoDeploy([
   "database",
   "provision",
@@ -44,22 +43,24 @@ const provision = await runDenoDeploy([
   org,
 ]);
 
-if (!provision.success) {
-  const output = `${provision.stdout}\n${provision.stderr}`;
-  if (/already|exist/i.test(output)) {
-    database = desiredDatabase;
-  } else if (/limit/i.test(output)) {
-    const list = await runDenoDeploy(["database", "list", "--token", token, "--org", org]);
-    if (!list.success) {
-      throw new Error(`Could not list Deno Deploy databases:\n${list.stdout}\n${list.stderr}`);
-    }
-    database = firstDenoKvDatabase(list.stdout) ?? firstDenoKvDatabase(list.stderr) ?? "";
-    if (!database) {
-      throw new Error(`No existing Deno KV database found after provision failed:\n${output}`);
-    }
-  } else {
-    throw new Error(`Could not provision Deno KV database:\n${output}`);
-  }
+const list = await runDenoDeploy([
+  "database",
+  "list",
+  "--json",
+  "--non-interactive",
+  "--token",
+  token,
+  "--org",
+  org,
+]);
+if (!list.success) {
+  throw new Error(`Could not list Deno Deploy databases:\n${list.stdout}\n${list.stderr}`);
+}
+const database = selectDenoKvDatabase(list.stdout, desiredDatabase);
+if (!database) {
+  throw new Error(
+    `No Deno KV database is available after provisioning:\n${provision.stdout}\n${provision.stderr}`,
+  );
 }
 
 const assign = await runDenoDeploy([
@@ -155,21 +156,10 @@ function authHeaders(): Record<string, string> {
   };
 }
 
-function firstDenoKvDatabase(output: string): string | null {
-  for (const line of output.split("\n")) {
-    if (!/denokv/i.test(line)) continue;
-    if (line.includes("│")) {
-      const cells = line.split("│").map((cell) => cell.trim()).filter(Boolean);
-      const name = cells.find((cell) =>
-        cell && !/denokv/i.test(cell) && !/created|updated/i.test(cell)
-      );
-      if (name) return name;
-    }
-    const words = line.trim().split(/\s+/).filter(Boolean);
-    const name = words.find((word) => !/denokv/i.test(word) && !/[│┌┐└┘─]/.test(word));
-    if (name) return name;
-  }
-  return null;
+function selectDenoKvDatabase(output: string, desiredName: string): string | null {
+  const databases = JSON.parse(output) as Array<{ engine?: string; name?: string }>;
+  const denoKv = databases.filter((database) => database.engine === "denokv" && database.name);
+  return denoKv.find((database) => database.name === desiredName)?.name ?? denoKv[0]?.name ?? null;
 }
 
 function required(value: string | undefined, name: string): string {
