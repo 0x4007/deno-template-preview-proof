@@ -1,0 +1,184 @@
+name: Deno Deploy
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  # A generated app uses one shared preview app. Queue deployments so preview
+  # KV assignment and the preview timeline cannot race another run.
+  group: deno-deploy-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6.0.3
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Validate
+        run: deno task check
+
+  deploy-production:
+    needs: validate
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6.0.3
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Require Deno Deploy token
+        env:
+          DENO_DEPLOY_TOKEN: ${{ secrets.DENO_DEPLOY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DENO_DEPLOY_TOKEN:-}" ]; then
+            echo "::error::DENO_DEPLOY_TOKEN repo or org secret is required"
+            exit 1
+          fi
+
+      - name: Deploy production
+        env:
+          DENO_DEPLOY_TOKEN: ${{ secrets.DENO_DEPLOY_TOKEN }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: deno task deploy
+
+  deploy-preview:
+    needs: validate
+    # Secrets are available only for pull requests from this repository. Fork
+    # pull requests remain validation-only and never enter this job.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DENO_DEPLOY_TOKEN: ${{ secrets.DENO_DEPLOY_TOKEN }}
+      GITHUB_SHA: ${{ github.sha }}
+      GITHUB_RUN_ID: ${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v6.0.3
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Resolve preview application
+        id: target
+        shell: bash
+        run: |
+          set -euo pipefail
+          org="$(jq -er '.deploy.org' deno.json)"
+          app="$(jq -er '.deploy.app' deno.json)"
+          preview_app="$(APP="$app" deno eval '
+            const app = Deno.env.get("APP") ?? "";
+            const base = app.toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "");
+            if (!base) throw new Error("deploy.app must contain a DNS-safe name");
+            let preview = `p-${base}`;
+            if (preview.length > 26) {
+              const bytes = new TextEncoder().encode(base);
+              const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+              const suffix = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("").slice(0, 6);
+              preview = `p-${base.slice(0, 17)}-${suffix}`;
+            }
+            console.log(preview.replace(/-+$/g, ""));
+          ')"
+          echo "org=$org" >> "$GITHUB_OUTPUT"
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+          echo "preview_app=$preview_app" >> "$GITHUB_OUTPUT"
+          echo "Preview application: $preview_app"
+
+      - name: Require Deno Deploy token
+        run: |
+          set -euo pipefail
+          if [ -z "${DENO_DEPLOY_TOKEN:-}" ]; then
+            echo "::error::DENO_DEPLOY_TOKEN repo or org secret is required"
+            exit 1
+          fi
+
+      - name: Prepare deploy root
+        run: deno task deploy:prepare
+
+      - name: Assign preview KV database
+        env:
+          PREVIEW_APP: ${{ steps.target.outputs.preview_app }}
+        run: deno task deploy:kv "$PREVIEW_APP"
+
+      - name: Deploy preview
+        id: deploy
+        env:
+          DEPLOY_ORG: ${{ steps.target.outputs.org }}
+          PREVIEW_APP: ${{ steps.target.outputs.preview_app }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          output="$(deno deploy \
+            --json \
+            --non-interactive \
+            --org "$DEPLOY_ORG" \
+            --app "$PREVIEW_APP" \
+            --token "$DENO_DEPLOY_TOKEN" \
+            .deploy-root 2>&1)" || {
+            echo "$output"
+            exit 1
+          }
+          echo "$output"
+          preview_url="$(printf '%s\n' "$output" | jq -er '.timelines[] | select(.partition == "Preview" or .context == "Preview") | .domains[]' | head -n 1 || true)"
+          if [ -z "$preview_url" ]; then
+            echo "::error::Deno Deploy did not report a preview URL"
+            exit 1
+          fi
+          echo "preview_url=$preview_url" >> "$GITHUB_OUTPUT"
+          echo "Preview URL: $preview_url"
+
+      - name: Verify preview
+        env:
+          PREVIEW_URL: ${{ steps.deploy.outputs.preview_url }}
+        run: curl --fail --silent --show-error --retry 12 --retry-delay 5 --retry-all-errors "$PREVIEW_URL/"
+
+      - name: Comment preview URL on pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIEW_URL: ${{ steps.deploy.outputs.preview_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          marker="<!-- deno-deploy-preview -->"
+          body="$(cat <<EOF
+          $marker
+          ### Deno Deploy preview
+
+          ${PREVIEW_URL}
+
+          Commit: ${GITHUB_SHA}
+          EOF
+          )"
+          comments_url="repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments"
+          comment_id="$(gh api --paginate "$comments_url" --jq ".[] | select(.body | contains(\"$marker\")) | .id" | head -n 1 || true)"
+          if [ -n "$comment_id" ]; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" \
+              --field body="$body" >/dev/null
+            echo "Updated preview comment ${comment_id}"
+          else
+            gh api --method POST "$comments_url" --field body="$body" >/dev/null
+            echo "Created preview comment"
+          fi
