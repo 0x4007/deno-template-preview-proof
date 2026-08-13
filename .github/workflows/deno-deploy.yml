@@ -158,22 +158,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PREVIEW_URL: ${{ steps.deploy.outputs.preview_url }}
+          PREVIEW_APP: ${{ steps.target.outputs.preview_app }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         shell: bash
         run: |
           set -euo pipefail
           marker="<!-- deno-deploy-preview -->"
-          body="$(cat <<EOF
-          $marker
-          ### Deno Deploy preview
-
-          ${PREVIEW_URL}
-
-          Commit: ${GITHUB_SHA}
-          EOF
-          )"
           comments_url="repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments"
           comment_id="$(gh api --paginate "$comments_url" --jq ".[] | select(.body | contains(\"$marker\")) | .id" | head -n 1 || true)"
+          existing_body="$(mktemp)"
+          if [ -n "$comment_id" ]; then
+            gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" --jq .body > "$existing_body"
+          fi
+          export COMMIT_SUBJECT="$(git log -1 --pretty=%s "$GITHUB_SHA")"
+          export RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          export TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          body="$(deno run --allow-read="$existing_body" --allow-env=PREVIEW_APP,COMMIT_SUBJECT,RUN_URL,GITHUB_SHA,TIMESTAMP,PREVIEW_URL,GITHUB_REPOSITORY,PR_NUMBER scripts/render_preview_comment.ts "$existing_body")"
           if [ -n "$comment_id" ]; then
             gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" \
               --field body="$body" >/dev/null
