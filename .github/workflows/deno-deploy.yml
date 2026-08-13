@@ -72,7 +72,7 @@ jobs:
     timeout-minutes: 30
     env:
       DENO_DEPLOY_TOKEN: ${{ secrets.DENO_DEPLOY_TOKEN }}
-      GITHUB_SHA: ${{ github.sha }}
+      PREVIEW_SHA: ${{ github.event.pull_request.head.sha }}
       GITHUB_RUN_ID: ${{ github.run_id }}
     steps:
       - uses: actions/checkout@v6.0.3
@@ -158,22 +158,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PREVIEW_URL: ${{ steps.deploy.outputs.preview_url }}
+          PREVIEW_APP: ${{ steps.target.outputs.preview_app }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         shell: bash
         run: |
           set -euo pipefail
           marker="<!-- deno-deploy-preview -->"
-          body="$(cat <<EOF
-          $marker
-          ### Deno Deploy preview
-
-          ${PREVIEW_URL}
-
-          Commit: ${GITHUB_SHA}
-          EOF
-          )"
           comments_url="repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments"
           comment_id="$(gh api --paginate "$comments_url" --jq ".[] | select(.body | contains(\"$marker\")) | .id" | head -n 1 || true)"
+          existing_body="$(mktemp)"
+          if [ -n "$comment_id" ]; then
+            gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" --jq .body > "$existing_body"
+          fi
+          export COMMIT_SUBJECT="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${PREVIEW_SHA}" --jq '.commit.message | split("\n")[0]')"
+          export DEPLOY_SHA="$PREVIEW_SHA"
+          export RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          export TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          body="$(deno run --allow-read="$existing_body" --allow-env=PREVIEW_APP,COMMIT_SUBJECT,RUN_URL,DEPLOY_SHA,TIMESTAMP,PREVIEW_URL,GITHUB_REPOSITORY,PR_NUMBER scripts/render_preview_comment.ts "$existing_body")"
           if [ -n "$comment_id" ]; then
             gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" \
               --field body="$body" >/dev/null
