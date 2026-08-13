@@ -72,7 +72,7 @@ jobs:
     timeout-minutes: 30
     env:
       DENO_DEPLOY_TOKEN: ${{ secrets.DENO_DEPLOY_TOKEN }}
-      GITHUB_SHA: ${{ github.sha }}
+      GITHUB_SHA: ${{ github.event.pull_request.head.sha }}
       GITHUB_RUN_ID: ${{ github.run_id }}
     steps:
       - uses: actions/checkout@v6.0.3
@@ -170,7 +170,7 @@ jobs:
           if [ -n "$comment_id" ]; then
             gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" --jq .body > "$existing_body"
           fi
-          export COMMIT_SUBJECT="$(git log -1 --pretty=%s "$GITHUB_SHA")"
+          export COMMIT_SUBJECT="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}" --jq '.commit.message | split("\n")[0]')"
           export RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           export TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           body="$(deno run --allow-read="$existing_body" --allow-env=PREVIEW_APP,COMMIT_SUBJECT,RUN_URL,GITHUB_SHA,TIMESTAMP,PREVIEW_URL,GITHUB_REPOSITORY,PR_NUMBER scripts/render_preview_comment.ts "$existing_body")"
