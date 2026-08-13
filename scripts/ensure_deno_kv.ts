@@ -49,11 +49,20 @@ if (!provision.success) {
   if (/already|exist/i.test(output)) {
     database = desiredDatabase;
   } else if (/limit/i.test(output)) {
-    const list = await runDenoDeploy(["database", "list", "--token", token, "--org", org]);
+    const list = await runDenoDeploy([
+      "database",
+      "list",
+      "--json",
+      "--non-interactive",
+      "--token",
+      token,
+      "--org",
+      org,
+    ]);
     if (!list.success) {
       throw new Error(`Could not list Deno Deploy databases:\n${list.stdout}\n${list.stderr}`);
     }
-    database = firstDenoKvDatabase(list.stdout) ?? firstDenoKvDatabase(list.stderr) ?? "";
+    database = firstDenoKvDatabase(list.stdout) ?? "";
     if (!database) {
       throw new Error(`No existing Deno KV database found after provision failed:\n${output}`);
     }
@@ -156,20 +165,8 @@ function authHeaders(): Record<string, string> {
 }
 
 function firstDenoKvDatabase(output: string): string | null {
-  for (const line of output.split("\n")) {
-    if (!/denokv/i.test(line)) continue;
-    if (line.includes("│")) {
-      const cells = line.split("│").map((cell) => cell.trim()).filter(Boolean);
-      const name = cells.find((cell) =>
-        cell && !/denokv/i.test(cell) && !/created|updated/i.test(cell)
-      );
-      if (name) return name;
-    }
-    const words = line.trim().split(/\s+/).filter(Boolean);
-    const name = words.find((word) => !/denokv/i.test(word) && !/[│┌┐└┘─]/.test(word));
-    if (name) return name;
-  }
-  return null;
+  const databases = JSON.parse(output) as Array<{ engine?: string; name?: string }>;
+  return databases.find((database) => database.engine === "denokv")?.name ?? null;
 }
 
 function required(value: string | undefined, name: string): string {
