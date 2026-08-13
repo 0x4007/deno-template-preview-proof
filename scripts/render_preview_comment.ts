@@ -107,7 +107,7 @@ if (import.meta.main) {
       mode: "preview",
       msg: required("COMMIT_SUBJECT"),
       run_url: required("RUN_URL"),
-      sha: required("GITHUB_SHA"),
+      sha: required("DEPLOY_SHA"),
       ts: required("TIMESTAMP"),
       url_line: required("PREVIEW_URL"),
     },
